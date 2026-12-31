@@ -25,6 +25,7 @@ function setRead(series, number, read) {
   if (read) readChapters.add(key); else readChapters.delete(key);
   try { localStorage.setItem(historyKey, JSON.stringify([...readChapters])); } catch {}
 }
+function priceLabel(access) { return access.priceYen + '円（税込）'; }
 function notifyReader(state, episodeID) {
   try { window.webkit?.messageHandlers?.mangaReader?.postMessage({state, episodeID}); } catch {}
 }
@@ -41,7 +42,9 @@ async function load() {
   restoreReadChapters();
   const params = new URL(location.href).searchParams;
   const id = params.get('episode');
-  const [catalog, ep] = await Promise.all([json('/api/v1/catalog'), id ? json('/api/episodes/' + encodeURIComponent(id)) : Promise.resolve(null)]);
+  // The iOS app embeds this reader; paid episodes are sold on the Web only.
+  const inApp = Boolean(window.webkit?.messageHandlers?.mangaReader);
+  const [catalog, ep] = await Promise.all([json(inApp ? '/api/v1/catalog' : '/api/v2/catalog'), id ? json('/api/episodes/' + encodeURIComponent(id)) : Promise.resolve(null)]);
   root.replaceChildren();
   if (!id) {
     const seriesID = params.get('series');
@@ -84,6 +87,7 @@ async function load() {
       section.append(toggle);
       const preferred = editions[0];
       section.append(link(preferred.title, episodeURL(preferred.id)));
+      if (preferred.access) section.append(text('span', priceLabel(preferred.access), 'price'));
       if (editions.length > 1) {
         const details = document.createElement('details');
         details.append(text('summary', 'ほかの版（' + (editions.length - 1) + '）'));
@@ -121,10 +125,17 @@ async function load() {
     }
     else root.append(text('p', block.type === 'speech' ? block.speaker + '「' + block.text + '」' : block.text, block.type));
   });
+  const locked = Boolean(ep.access && !ep.access.purchased);
+  if (locked) {
+    const paywall = document.createElement('section'); paywall.className = 'paywall';
+    paywall.append(text('h2', '試し読みはここまで'), text('p', '続きは' + priceLabel(ep.access) + 'で読めます。'),
+      text('p', '購入は準備中です。'));
+    root.append(paywall);
+  }
   // Record only once the first page actually loads; failed readers remain unread.
   if (series && chapter) {
     const firstImage = root.querySelector('img');
-    const mark = () => { setRead(series, chapter.number, true); notifyReader('ready', id); };
+    const mark = () => { if (!locked) setRead(series, chapter.number, true); notifyReader('ready', id); };
     if (!firstImage || (firstImage.complete && firstImage.naturalWidth > 0)) mark();
     else {
       firstImage.addEventListener('load', mark, {once: true});

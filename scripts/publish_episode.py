@@ -12,6 +12,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument('base_url')
 parser.add_argument('episode_id')
 parser.add_argument('episode_json', type=Path)
+parser.add_argument('--paid-after', type=int, metavar='BLOCKS',
+                    help='Sell the episode, leaving this many leading blocks as a free preview')
 args = parser.parse_args()
 if not args.base_url.startswith('https://') and not args.base_url.startswith('http://localhost:'):
     parser.error('Use HTTPS (or localhost for development)')
@@ -56,5 +58,9 @@ for name in dict.fromkeys(names):
             continue
         raise SystemExit(f'Image upload failed: HTTP {error.code}') from None
     print('Uploaded:', name)
-request('/admin/episodes/' + args.episode_id, json.dumps(episode, ensure_ascii=False).encode(), 'application/json')
+kind = 'episodes'
+if args.paid_after is not None:
+    kind = 'paid-episodes'
+    episode['previewBlocks'] = args.paid_after
+request(f'/admin/{kind}/' + args.episode_id, json.dumps(episode, ensure_ascii=False).encode(), 'application/json')
 print('Published:', base + '/?episode=' + args.episode_id)
