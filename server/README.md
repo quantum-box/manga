@@ -155,6 +155,27 @@ TACHYONの会員名簿（end-user directory）を使う。次の4つがそろう
 
 ローカルの確認は`node server/test/member-flow.cjs`（Playwright）。模擬のTACHYONを立てるため、実際の名簿は使わない。
 
+## 1話ごとの購入
+
+支払いの作成と結果の確認はTACHYONに任せ、このサーバーはStripeの秘密鍵を持たない。会員ログインの設定と次の4つがそろうまで、有料話には「購入は準備中です」と表示する。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `TACHYON_API_URL` | `https://api.n1.tachy.one` |
+| `TACHYON_TENANT_ID` | 売上を受け取るStripeアカウントを登録したtenant |
+| `TACHYON_PAYMENT_API_KEY` | 公開決済だけを許可したAPI key（secretとして登録） |
+| `PAYMENT_WEBHOOK_SECRET` | TACHYONが通知の署名に使う値（secretとして登録） |
+
+- 購入はD1の`orders`に残す。作品と話数で記録するため、改訂で公開IDが変わっても読める。
+- 同じ会員の同じ話には、支払い中または支払い済みの注文を1つしか作れない。複数のタブで押しても二重に請求しない。
+- 本文を開くのは、注文番号・金額・通貨がTACHYONの答えと一致した支払いだけ。途中でタブを閉じても、次に話を開いたときに確認する。
+- 通知の受け口は`POST /v1/webhooks/tachyon/stripe/{tenant}`。全額返金の通知が届くと読めなくなる。一部返金では変わらない。
+- **TACHYONは今のところ、支払いの通知をFieldにしか送らず、返金の通知は送らない。** 本番で売る前にTACHYON側の対応が要る。
+- 退会者の購入記録は、会員を特定できない形にして売上として残す。
+- 読めるかどうかの判定は`lib.rs`の`unlocked`に集めている。購入以外の開け方を足すときもここに加える。
+
+ローカルの確認は`node server/test/purchase-flow.cjs`。TACHYONとStripeの画面は模擬で、実際の決済は行わない。
+
 ## iOS配信API v1
 
 `GET /api/v1/catalog`はiOSの`MangaTitle` / `Episode`と同じJSON配列を返す。
