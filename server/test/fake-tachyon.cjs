@@ -10,7 +10,7 @@ exports.start = async port => {
   const issuer = `${base}/end-users/eud_test`;
   const state = {
     member: 'eu_reader1', accessSeconds: 600, down: false, codes: new Map(), refresh: new Map(),
-    withdrawn: [], revoked: 0, refreshes: 0, reused: 0, problems: [],
+    payments: new Map(), withdrawn: [], revoked: 0, refreshes: 0, reused: 0, problems: [],
   };
   const token = member => {
     const now = Math.floor(Date.now() / 1000);
@@ -54,7 +54,23 @@ exports.start = async port => {
       state.refresh.delete(form.get('refresh_token')); state.refreshes++;
       return send(200, token(member));
     }
-    if (exports.payments && await exports.payments(state, req, url, body, send)) return;
+    if (path === '/v1/graphql' || path === '/v1/payment/stripe/payment-intents/confirm') {
+      if (req.headers.authorization !== 'Bearer fake-payment-key' || req.headers['x-operator-id'] !== 'tn_test') return send(401, {});
+      const asked = JSON.parse(body);
+      if (path === '/v1/graphql') {
+        const input = asked.variables.input;
+        let id = [...state.payments.keys()].find(key => state.payments.get(key).key === input.idempotencyKey);
+        if (!id) {
+          id = 'pi_' + crypto.randomUUID();
+          state.payments.set(id, {key: input.idempotencyKey, status: 'requires_payment_method', amount: input.amountMinorUnits,
+            currency: input.currency.toLowerCase(), metadata: Object.fromEntries(input.metadata.map(m => [m.key, m.value]))});
+        }
+        return send(200, {data: {createPublicPaymentIntent: {clientSecret: id + '_secret_x', publishableKey: 'pk_test_fake', paymentIntentId: id, stripeAccount: null}}});
+      }
+      const payment = state.payments.get(asked.paymentIntentId);
+      if (!payment || asked.tenantId !== 'tn_test') return send(404, {});
+      return send(200, {paymentIntentId: asked.paymentIntentId, status: payment.status, amountMinorUnits: payment.amount, currency: payment.currency, metadata: payment.metadata});
+    }
     send(404, {});
   });
   await new Promise(done => server.listen(port, done));

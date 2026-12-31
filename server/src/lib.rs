@@ -4,6 +4,7 @@ mod access;
 mod http;
 mod members;
 mod series;
+mod shop;
 use access::{ImageAccess, PaidEpisode};
 use std::hash::{Hash, Hasher};
 
@@ -41,7 +42,7 @@ fn headers(content_type: &str, cache: &str) -> Result<Headers> {
     h.set("Content-Type", content_type)?;
     h.set("Cache-Control", cache)?;
     h.set("X-Content-Type-Options", "nosniff")?;
-    h.set("Content-Security-Policy", "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'")?;
+    h.set("Content-Security-Policy", "default-src 'self'; img-src 'self'; script-src 'self' https://js.stripe.com https://*.js.stripe.com; connect-src 'self' https://api.stripe.com; frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; style-src 'self'; frame-ancestors 'none'")?;
     Ok(h)
 }
 async fn catalog(bucket: &Bucket, include_paid: bool) -> Result<Response> {
@@ -169,11 +170,41 @@ async fn stored_paid(bucket: &Bucket, id: &str) -> Result<Option<PaidEpisode>> {
         .map(Some)
         .map_err(|_| Error::from("Invalid stored paid episode"))
 }
-/// Whether the reader has bought this episode. Member login and purchases do not
-/// exist yet, so every paid episode stays locked. Purchases must be looked up by
-/// series and number, because the publish ID changes with every revision.
-async fn purchased(_req: &Request, _env: &Env, _id: &str) -> Result<bool> {
-    Ok(false)
+/// Whether this reader may read the paid part. Every way to unlock an episode
+/// belongs here. `ask` also checks an unfinished payment with TACHYON.
+async fn unlocked(req: &Request, env: &Env, id: &str, ask: bool) -> Result<bool> {
+    let (Some(members), Some(shop)) = (members::Members::from_env(env), shop::Shop::from_env(env))
+    else {
+        return Ok(false);
+    };
+    let db = env.d1("DB")?;
+    let Some(member) = members.member(req, &db).await? else {
+        return Ok(false);
+    };
+    let info = series::identify(id, "");
+    shop.owns(&db, &member, &info.id, info.number, ask).await
+}
+/// Starts or continues buying one episode.
+async fn buy(req: &mut Request, env: &Env) -> Result<Response> {
+    let (Some(members), Some(shop)) = (members::Members::from_env(env), shop::Shop::from_env(env))
+    else {
+        return Response::error("Not found", 404);
+    };
+    if !members.same_origin(req)? {
+        return Response::error("Forbidden", 403);
+    }
+    let db = env.d1("DB")?;
+    let Some(member) = members.member(req, &db).await? else {
+        return Response::error("Unauthorized", 401);
+    };
+    let body: serde_json::Value = req.json().await.unwrap_or_default();
+    let id = body["episode"].as_str().unwrap_or_default();
+    if !slug(id) || stored_paid(&env.bucket("MANGA")?, id).await?.is_none() {
+        return Response::error("Not found", 404);
+    }
+    let info = series::identify(id, "");
+    let form = shop.buy(&db, &member, &info.id, info.number).await?;
+    private_json(&serde_json::json!({"purchased": form.is_none(), "payment": form}))
 }
 /// A reason to refuse publishing, or None. Images must already be uploaded.
 async fn publish_error(
@@ -227,7 +258,7 @@ async fn account_route(req: &Request, env: &Env, path: &str) -> Result<Option<Re
         (req.method(), path),
         (
             Method::Get,
-            "/api/me" | "/sign-in" | "/callback" | "/account"
+            "/api/me" | "/api/library" | "/sign-in" | "/callback" | "/account"
         ) | (Method::Post, "/sign-out")
     );
     if !known {
@@ -236,7 +267,7 @@ async fn account_route(req: &Request, env: &Env, path: &str) -> Result<Option<Re
     let Some(members) = members else {
         if path == "/api/me" {
             return Ok(Some(private_json(
-                &serde_json::json!({"signInAvailable": false, "signedIn": false}),
+                &serde_json::json!({"signInAvailable": false, "signedIn": false, "purchaseAvailable": false}),
             )?));
         }
         return Response::error("Not found", 404).map(Some);
@@ -248,7 +279,20 @@ async fn account_route(req: &Request, env: &Env, path: &str) -> Result<Option<Re
     match path {
         "/api/me" => {
             let signed_in = members.member(req, &db).await?.is_some();
-            private_json(&serde_json::json!({"signInAvailable": true, "signedIn": signed_in}))
+            private_json(&serde_json::json!({
+                "signInAvailable": true, "signedIn": signed_in,
+                "purchaseAvailable": shop::Shop::from_env(env).is_some()
+            }))
+        }
+        "/api/library" => {
+            let Some(member) = members.member(req, &db).await? else {
+                return Response::error("Unauthorized", 401).map(Some);
+            };
+            let purchases = match shop::Shop::from_env(env) {
+                Some(shop) => shop.purchases(&db, &member).await?,
+                None => Vec::new(),
+            };
+            private_json(&serde_json::to_value(purchases)?)
         }
         "/sign-in" => members.sign_in(req),
         "/callback" => members.callback(req, &db).await,
@@ -312,6 +356,18 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
             }
         }
     }
+    match (req.method(), parts.as_slice()) {
+        (Method::Post, ["api", "purchases"]) => return buy(&mut req, &env).await,
+        // The path TACHYON forwards payment events to.
+        (Method::Post, ["v1", "webhooks", "tachyon", "stripe", tenant]) => {
+            let Some(shop) = shop::Shop::from_env(&env) else {
+                return Response::error("Not found", 404);
+            };
+            let status = shop.webhook(&mut req, &env.d1("DB")?, tenant).await?;
+            return Ok(Response::empty()?.with_status(status));
+        }
+        _ => {}
+    }
     let bucket = env.bucket("MANGA")?;
     match (req.method(), parts.as_slice()) {
         (Method::Get, ["api", "v1", "catalog"]) => catalog(&bucket, false).await,
@@ -344,7 +400,7 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
                 let Some(paid) = stored_paid(&bucket, id).await? else {
                     return Response::error("Not found", 404);
                 };
-                let body = paid.reader_json(purchased(&req, &env, id).await?)?;
+                let body = paid.reader_json(unlocked(&req, &env, id, true).await?)?;
                 return Ok(Response::from_json(&body)?
                     .with_headers(headers("application/json", "private, no-store")?));
             };
@@ -360,7 +416,7 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
                 let Some(paid) = stored_paid(&bucket, id).await? else {
                     return Response::error("Not found", 404);
                 };
-                return match paid.image_access(name, purchased(&req, &env, id).await?) {
+                return match paid.image_access(name, unlocked(&req, &env, id, false).await?) {
                     ImageAccess::Public => image(&bucket, id, name, "public, max-age=300").await,
                     ImageAccess::Buyer => image(&bucket, id, name, "private, no-store").await,
                     ImageAccess::Denied => Response::error("Not found", 404),

@@ -395,6 +395,9 @@ impl Members {
                 db.batch(vec![
                     db.prepare("DELETE FROM sessions WHERE member_id = ?")
                         .bind(&[member.as_str().into()])?,
+                    // The sale stays in the books, without whose it was.
+                    db.prepare("UPDATE orders SET member_id = 'withdrawn:' || id, payment_form = NULL WHERE member_id = ?")
+                        .bind(&[member.as_str().into()])?,
                 ])
                 .await?;
                 erased += 1;
@@ -410,7 +413,7 @@ impl Members {
             member_id: String,
         }
         let rows = db
-            .prepare("SELECT DISTINCT member_id FROM sessions")
+            .prepare("SELECT member_id FROM sessions UNION SELECT member_id FROM orders WHERE member_id LIKE 'eu\\_%' ESCAPE '\\'")
             .all()
             .await?
             .results::<Row>()?;
