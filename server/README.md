@@ -134,6 +134,27 @@ python3 scripts/publish_episode.py https://manga-server.txcloud.app <公開ID> <
 - 有料話の原稿と画像は、公開リポジトリであるここへコミットしない。
 - `publish_latest_webtoons.py`は無料話専用。
 
+## 会員ログイン
+
+TACHYONの会員名簿（end-user directory）を使う。次の4つがそろうまでログインは表示されず、無料の話は今までどおり読める。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `APP_ORIGIN` | `https://manga-server.txcloud.app` |
+| `MEMBER_ISSUER` | `https://api.n1.tachy.one/end-users/eud_...` |
+| `MEMBER_CLIENT_ID` | `tachyon_oc_...` |
+| `MEMBER_CLIENT_SECRET` | 登録時に作った乱数（secretとして登録） |
+
+名簿とアプリの登録はtachyon-appsの「会員名簿とアプリの登録」に従う。戻り先は`{APP_ORIGIN}/callback`、scopeは`openid email`。
+戻り先が固定なので、PRプレビューではログインを使わない。
+
+- ブラウザに渡すのは自サイトのセッションcookieだけ。tokenはD1（`DB`）に置き、cookieの値はハッシュだけを保存する。
+- tokenの更新は1リクエストだけが行う。TACHYONの障害中は最長24時間、ログイン状態を保つ。
+- **退会者の消去を1日1回呼び出す。** TACHYONは退会を知らせないため、退会から7日以内に消すには定期実行が要る。
+  `curl -X POST -H "Authorization: Bearer $MANGA_ADMIN_TOKEN" {APP_ORIGIN}/admin/members/erase-withdrawn`
+
+ローカルの確認は`node server/test/member-flow.cjs`（Playwright）。模擬のTACHYONを立てるため、実際の名簿は使わない。
+
 ## iOS配信API v1
 
 `GET /api/v1/catalog`はiOSの`MangaTitle` / `Episode`と同じJSON配列を返す。

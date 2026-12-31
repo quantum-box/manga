@@ -7,3 +7,8 @@ command = "worker-build --release"
 [[r2_buckets]]
 binding = "MANGA"
 bucket_name = "manga-local"
+[[d1_databases]]
+binding = "DB"
+database_name = "manga-local"
+database_id = "manga-local"
+migrations_dir = "migrations"

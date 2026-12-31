@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use worker::*;
 mod access;
+mod http;
+mod members;
 mod series;
 use access::{ImageAccess, PaidEpisode};
 use std::hash::{Hash, Hasher};
@@ -218,6 +220,46 @@ async fn image(bucket: &Bucket, id: &str, name: &str, cache: &str) -> Result<Res
             .with_headers(headers(&mime, cache)?),
     )
 }
+/// Sign-in routes. Everything else keeps working while sign-in is not set up.
+async fn account_route(req: &Request, env: &Env, path: &str) -> Result<Option<Response>> {
+    let members = members::Members::from_env(env);
+    let known = matches!(
+        (req.method(), path),
+        (
+            Method::Get,
+            "/api/me" | "/sign-in" | "/callback" | "/account"
+        ) | (Method::Post, "/sign-out")
+    );
+    if !known {
+        return Ok(None);
+    }
+    let Some(members) = members else {
+        if path == "/api/me" {
+            return Ok(Some(private_json(
+                &serde_json::json!({"signInAvailable": false, "signedIn": false}),
+            )?));
+        }
+        return Response::error("Not found", 404).map(Some);
+    };
+    if req.method() == Method::Post && !members.same_origin(req)? {
+        return Response::error("Forbidden", 403).map(Some);
+    }
+    let db = env.d1("DB")?;
+    match path {
+        "/api/me" => {
+            let signed_in = members.member(req, &db).await?.is_some();
+            private_json(&serde_json::json!({"signInAvailable": true, "signedIn": signed_in}))
+        }
+        "/sign-in" => members.sign_in(req),
+        "/callback" => members.callback(req, &db).await,
+        "/account" => members.account(),
+        _ => members.sign_out(req, &db).await,
+    }
+    .map(Some)
+}
+fn private_json(value: &serde_json::Value) -> Result<Response> {
+    Ok(Response::from_json(value)?.with_headers(headers("application/json", "private, no-store")?))
+}
 async fn handle(mut req: Request, env: Env) -> Result<Response> {
     let path = req.path();
     if req.method() == Method::Get {
@@ -239,6 +281,9 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
         if path == "/health" {
             return Response::from_json(&serde_json::json!({"status":"ok"}));
         }
+    }
+    if let Some(response) = account_route(&req, &env, &path).await? {
+        return Ok(response);
     }
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let admin = parts.first() == Some(&"admin");
@@ -490,6 +535,13 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
                 .await?;
             Response::empty().map(|r| r.with_status(204))
         }
+        (Method::Post, ["admin", "members", "erase-withdrawn"]) => {
+            let Some(members) = members::Members::from_env(&env) else {
+                return Response::error("Sign-in is not set up", 409);
+            };
+            let erased = members.erase_all_withdrawn(&env.d1("DB")?).await?;
+            private_json(&serde_json::json!({"erased": erased}))
+        }
         _ => Response::error("Not found", 404),
     }
 }
@@ -497,7 +549,10 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
 pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match handle(req, env).await {
         Ok(response) => Ok(response),
-        Err(_) => Response::error("Service unavailable", 503),
+        Err(error) => {
+            console_error!("{error}");
+            Response::error("Service unavailable", 503)
+        }
     }
 }
 #[cfg(test)]

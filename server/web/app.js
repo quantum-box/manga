@@ -38,19 +38,46 @@ async function json(url) {
   if (!response.ok) throw new Error('読み込めませんでした。時間をおいて再読み込みしてください。');
   return response.json();
 }
+// Signing in is optional: reading free episodes works whatever this answers.
+async function currentReader(inApp) {
+  if (inApp) return {signInAvailable: false, signedIn: false};
+  try { return await json('/api/me'); } catch { return {signInAvailable: false, signedIn: false}; }
+}
+function signInURL() { return '/sign-in?return=' + encodeURIComponent(location.pathname + location.search); }
+function showAccount(reader) {
+  if (!reader.signInAvailable) return;
+  document.querySelector('#account').replaceChildren(reader.signedIn ? link('マイページ', '/?mypage') : link('ログイン', signInURL()));
+}
+function showMyPage(reader) {
+  document.title = 'マイページ · Manga';
+  root.append(text('h1', 'マイページ'));
+  if (!reader.signedIn) {
+    root.append(text('p', reader.signInAvailable ? 'ログインすると表示できます。' : 'ログインは準備中です。'));
+    if (reader.signInAvailable) { const nav = document.createElement('nav'); nav.append(link('ログインする', signInURL())); root.append(nav); }
+    return;
+  }
+  const nav = document.createElement('nav');
+  nav.append(link('アカウントの管理・退会', '/account'), link('シリーズ一覧', '/'));
+  const form = document.createElement('form'); form.method = 'post'; form.action = '/sign-out';
+  const button = text('button', 'ログアウト', 'plain'); form.append(button);
+  root.append(nav, form);
+}
 async function load() {
   restoreReadChapters();
   const params = new URL(location.href).searchParams;
   const id = params.get('episode');
   // The iOS app embeds this reader; paid episodes are sold on the Web only.
   const inApp = Boolean(window.webkit?.messageHandlers?.mangaReader);
-  const [catalog, ep] = await Promise.all([json(inApp ? '/api/v1/catalog' : '/api/v2/catalog'), id ? json('/api/episodes/' + encodeURIComponent(id)) : Promise.resolve(null)]);
+  const [reader, catalog, ep] = await Promise.all([currentReader(inApp), json(inApp ? '/api/v1/catalog' : '/api/v2/catalog'), id ? json('/api/episodes/' + encodeURIComponent(id)) : Promise.resolve(null)]);
   root.replaceChildren();
+  showAccount(reader);
+  if (params.has('mypage')) return showMyPage(reader);
   if (!id) {
     const seriesID = params.get('series');
     if (!seriesID) {
       document.title = 'シリーズ一覧 · Manga';
       root.append(text('h1', 'シリーズ一覧'));
+      if (params.get('sign-in') === 'failed') root.append(text('p', 'ログインできませんでした。もう一度お試しください。'));
       if (!catalog.length) root.append(text('p', '公開されたシリーズはまだありません。'));
       const nav = document.createElement('nav'); nav.className = 'series-list';
       catalog.forEach(series => {

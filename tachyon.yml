@@ -25,6 +25,10 @@ spec:
         - binding: MANGA
           bucketName: manga-content
           managed: true
+      d1Databases:
+        - binding: DB
+          databaseName: manga-members
+          migrationsDir: migrations
       envVars:
         - name: ADMIN_TOKEN
           valueFrom:
