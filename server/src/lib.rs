@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use worker::*;
+mod access;
 mod series;
+use access::{ImageAccess, PaidEpisode};
 use std::hash::{Hash, Hasher};
 
 const MAX_IMAGE: usize = 16 * 1024 * 1024;
@@ -39,6 +41,182 @@ fn headers(content_type: &str, cache: &str) -> Result<Headers> {
     h.set("X-Content-Type-Options", "nosniff")?;
     h.set("Content-Security-Policy", "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'")?;
     Ok(h)
+}
+async fn catalog(bucket: &Bucket, include_paid: bool) -> Result<Response> {
+    // A publish changes the generation, so a cached index can never hide it indefinitely.
+    let generation = bucket
+        .head("catalog/generation")
+        .await?
+        .map(|o| o.etag())
+        .unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    include_str!("../../content/catalog.json").hash(&mut hasher);
+    include_str!("series.rs").hash(&mut hasher);
+    include_str!("lib.rs").hash(&mut hasher);
+    include_str!("access.rs").hash(&mut hasher);
+    let index_key = format!(
+        "catalog/index-{}-{:x}.json",
+        if include_paid { "web-v1" } else { "v2" },
+        hasher.finish()
+    );
+    if let Some(index) = bucket.get(&index_key).execute().await? {
+        if index.custom_metadata()?.get("generation") == Some(&generation) {
+            let bytes = index.body().ok_or("Missing index body")?.bytes().await?;
+            return Ok(Response::from_bytes(bytes)?
+                .with_headers(headers("application/json", "public, max-age=30")?));
+        }
+    }
+    let metadata: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../content/catalog.json"))?;
+    let mut keys = Vec::new();
+    let prefixes: &[&str] = if include_paid {
+        &["episodes/", "paid/"]
+    } else {
+        &["episodes/"]
+    };
+    for prefix in prefixes {
+        let list = bucket.list().prefix(*prefix).limit(1000).execute().await?;
+        keys.extend(list.objects().iter().map(|o| (o.key(), *prefix)));
+    }
+    let mut groups = std::collections::BTreeMap::<
+        String,
+        Vec<(series::SeriesInfo, String, String, String, String, bool)>,
+    >::new();
+    for (key, prefix) in keys {
+        let paid = prefix == "paid/";
+        let id = key.trim_start_matches(prefix).trim_end_matches(".json");
+        if !slug(id) {
+            continue;
+        }
+        let Some(object) = bucket.get(&key).execute().await? else {
+            continue;
+        };
+        let revision = object.etag();
+        let ep: Episode =
+            serde_json::from_slice(&object.body().ok_or("Missing body")?.bytes().await?)?;
+        let Some(cover) = ep.cover.as_ref().or_else(|| {
+            ep.blocks.iter().find_map(|b| {
+                if let Block::Image { src, .. } = b {
+                    Some(src)
+                } else {
+                    None
+                }
+            })
+        }) else {
+            continue;
+        };
+        let info = series::identify(id, &ep.title);
+        groups.entry(info.id.clone()).or_default().push((
+            info,
+            id.to_owned(),
+            ep.subtitle.unwrap_or_else(|| ep.title.clone()),
+            format!("/images/{id}/{cover}"),
+            revision,
+            paid,
+        ));
+    }
+    let mut titles = Vec::new();
+    for (series_id, mut entries) in groups {
+        entries.sort_by(|a, b| (a.0.number, a.0.rank, &a.1).cmp(&(b.0.number, b.0.rank, &b.1)));
+        let revisions: Vec<_> = entries.iter().map(|e| e.4.as_str()).collect();
+        let revision = revisions.join(":");
+        let meta = metadata
+            .iter()
+            .find(|m| m["id"].as_str() == Some(series_id.as_str()));
+        let episodes: Vec<_> = entries.iter().map(|(info, id, subtitle, _, revision, paid)| {
+            let local_id = id.strip_prefix(&format!("{series_id}-")).unwrap_or(id);
+            let episode_meta = meta.and_then(|m| m["episodes"].as_array()).and_then(|eps| {
+                eps.iter().find(|e| e["id"].as_str() == Some(local_id))
+                    .or_else(|| eps.iter().find(|e| e["number"].as_u64() == Some(u64::from(info.number))))
+            });
+            let chapter_title = series::chapter_title(id, episode_meta.and_then(|e| e["title"].as_str()).unwrap_or(subtitle));
+            let mut episode = serde_json::json!({
+                "id": id, "number": info.number, "title": chapter_title, "edition": "",
+                "revision": revision, "reader": format!("/?episode={id}"), "background": "#111111"
+            });
+            if *paid {
+                episode["access"] = serde_json::json!({"priceYen": access::PRICE_YEN});
+            }
+            episode
+        }).collect();
+        titles.push(serde_json::json!({
+            "id": format!("online-{series_id}"), "title": meta.and_then(|m| m["title"].as_str()).unwrap_or(&entries[0].0.title),
+            "genre": meta.and_then(|m| m["genre"].as_str()).unwrap_or("Webtoon"), "revision": revision, "image": entries[0].3,
+            "tagline": meta.and_then(|m| m["tagline"].as_str()).unwrap_or(""),
+            "synopsis": meta.and_then(|m| m["synopsis"].as_str()).unwrap_or("配信中のWebtoon"), "episodes": episodes
+        }));
+    }
+    let bytes = serde_json::to_vec(&titles)?;
+    bucket
+        .put(index_key, bytes.clone())
+        .custom_metadata(std::collections::HashMap::from([(
+            "generation".into(),
+            generation,
+        )]))
+        .execute()
+        .await?;
+    Ok(Response::from_bytes(bytes)?
+        .with_headers(headers("application/json", "public, max-age=30")?))
+}
+async fn stored_paid(bucket: &Bucket, id: &str) -> Result<Option<PaidEpisode>> {
+    let Some(object) = bucket.get(format!("paid/{id}.json")).execute().await? else {
+        return Ok(None);
+    };
+    let bytes = object.body().ok_or("Missing body")?.bytes().await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| Error::from("Invalid stored paid episode"))
+}
+/// Whether the reader has bought this episode. Member login and purchases do not
+/// exist yet, so every paid episode stays locked. Purchases must be looked up by
+/// series and number, because the publish ID changes with every revision.
+async fn purchased(_req: &Request, _env: &Env, _id: &str) -> Result<bool> {
+    Ok(false)
+}
+/// A reason to refuse publishing, or None. Images must already be uploaded.
+async fn publish_error(
+    bucket: &Bucket,
+    id: &str,
+    ep: &Episode,
+) -> Result<Option<(&'static str, u16)>> {
+    if ep.title.trim().is_empty()
+        || ep.title.len() > 500
+        || ep.blocks.is_empty()
+        || ep.blocks.len() > 500
+    {
+        return Ok(Some(("Invalid episode", 400)));
+    }
+    if let Some(cover) = &ep.cover {
+        if !image_name(cover) || bucket.head(format!("images/{id}/{cover}")).await?.is_none() {
+            return Ok(Some(("Upload a valid cover before publishing", 409)));
+        }
+    }
+    let mut images = 0;
+    for block in &ep.blocks {
+        if let Block::Image { src, .. } = block {
+            if !image_name(src) {
+                return Ok(Some(("Invalid image name", 400)));
+            }
+            if bucket.head(format!("images/{id}/{src}")).await?.is_none() {
+                return Ok(Some(("Upload images before publishing", 409)));
+            }
+            images += 1;
+        }
+    }
+    Ok((images == 0).then_some(("An image is required", 400)))
+}
+async fn image(bucket: &Bucket, id: &str, name: &str, cache: &str) -> Result<Response> {
+    let Some(obj) = bucket.get(format!("images/{id}/{name}")).execute().await? else {
+        return Response::error("Not found", 404);
+    };
+    let mime = obj
+        .http_metadata()
+        .content_type
+        .unwrap_or("application/octet-stream".into());
+    Ok(
+        Response::from_stream(obj.body().ok_or("Missing body")?.stream()?)?
+            .with_headers(headers(&mime, cache)?),
+    )
 }
 async fn handle(mut req: Request, env: Env) -> Result<Response> {
     let path = req.path();
@@ -91,122 +269,11 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
     }
     let bucket = env.bucket("MANGA")?;
     match (req.method(), parts.as_slice()) {
-        (Method::Get, ["api", "v1", "catalog"]) => {
-            // A publish changes the generation, so a cached index can never hide it indefinitely.
-            let generation = bucket
-                .head("catalog/generation")
-                .await?
-                .map(|o| o.etag())
-                .unwrap_or_default();
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            include_str!("../../content/catalog.json").hash(&mut hasher);
-            include_str!("series.rs").hash(&mut hasher);
-            include_str!("lib.rs").hash(&mut hasher);
-            let index_key = format!("catalog/index-v2-{:x}.json", hasher.finish());
-            if let Some(index) = bucket.get(&index_key).execute().await? {
-                if index.custom_metadata()?.get("generation") == Some(&generation) {
-                    let bytes = index.body().ok_or("Missing index body")?.bytes().await?;
-                    return Ok(Response::from_bytes(bytes)?
-                        .with_headers(headers("application/json", "public, max-age=30")?));
-                }
-            }
-            let metadata: Vec<serde_json::Value> =
-                serde_json::from_str(include_str!("../../content/catalog.json"))?;
-            let list = bucket
-                .list()
-                .prefix("episodes/")
-                .limit(1000)
-                .execute()
-                .await?;
-            let mut groups = std::collections::BTreeMap::<
-                String,
-                Vec<(series::SeriesInfo, String, String, String, String)>,
-            >::new();
-            for object in list.objects() {
-                let key = object.key();
-                let id = key
-                    .trim_start_matches("episodes/")
-                    .trim_end_matches(".json");
-                if !slug(id) {
-                    continue;
-                }
-                let Some(object) = bucket.get(&key).execute().await? else {
-                    continue;
-                };
-                let revision = object.etag();
-                let ep: Episode =
-                    serde_json::from_slice(&object.body().ok_or("Missing body")?.bytes().await?)?;
-                let Some(cover) = ep.cover.as_ref().or_else(|| {
-                    ep.blocks.iter().find_map(|b| {
-                        if let Block::Image { src, .. } = b {
-                            Some(src)
-                        } else {
-                            None
-                        }
-                    })
-                }) else {
-                    continue;
-                };
-                let info = series::identify(id, &ep.title);
-                groups.entry(info.id.clone()).or_default().push((
-                    info,
-                    id.to_owned(),
-                    ep.subtitle.unwrap_or_else(|| ep.title.clone()),
-                    format!("/images/{id}/{cover}"),
-                    revision,
-                ));
-            }
-            let mut titles = Vec::new();
-            for (series_id, mut entries) in groups {
-                entries.sort_by(|a, b| {
-                    (a.0.number, a.0.rank, &a.1).cmp(&(b.0.number, b.0.rank, &b.1))
-                });
-                let revisions: Vec<_> = entries.iter().map(|e| e.4.as_str()).collect();
-                let revision = revisions.join(":");
-                let meta = metadata.iter().find(|m| m["id"].as_str() == Some(series_id.as_str()));
-                let episodes: Vec<_> = entries.iter().map(|(info, id, subtitle, _, revision)| {
-                    let local_id = id.strip_prefix(&format!("{series_id}-")).unwrap_or(id);
-                    let episode_meta = meta.and_then(|m| m["episodes"].as_array()).and_then(|eps| {
-                        eps.iter().find(|e| e["id"].as_str() == Some(local_id))
-                            .or_else(|| eps.iter().find(|e| e["number"].as_u64() == Some(u64::from(info.number))))
-                    });
-                    let chapter_title = series::chapter_title(id, episode_meta.and_then(|e| e["title"].as_str()).unwrap_or(subtitle));
-                    serde_json::json!({
-                        "id": id, "number": info.number, "title": chapter_title, "edition": "",
-                        "revision": revision, "reader": format!("/?episode={id}"), "background": "#111111"
-                    })
-                }).collect();
-                titles.push(serde_json::json!({
-                    "id": format!("online-{series_id}"), "title": meta.and_then(|m| m["title"].as_str()).unwrap_or(&entries[0].0.title),
-                    "genre": meta.and_then(|m| m["genre"].as_str()).unwrap_or("Webtoon"), "revision": revision, "image": entries[0].3,
-                    "tagline": meta.and_then(|m| m["tagline"].as_str()).unwrap_or(""),
-                    "synopsis": meta.and_then(|m| m["synopsis"].as_str()).unwrap_or("配信中のWebtoon"), "episodes": episodes
-                }));
-            }
-            let bytes = serde_json::to_vec(&titles)?;
-            bucket
-                .put(index_key, bytes.clone())
-                .custom_metadata(std::collections::HashMap::from([(
-                    "generation".into(),
-                    generation,
-                )]))
-                .execute()
-                .await?;
-            Ok(Response::from_bytes(bytes)?
-                .with_headers(headers("application/json", "public, max-age=30")?))
-        }
+        (Method::Get, ["api", "v1", "catalog"]) => catalog(&bucket, false).await,
+        // The Web catalog also lists paid episodes; v1 feeds the iOS app and stays free only.
+        (Method::Get, ["api", "v2", "catalog"]) => catalog(&bucket, true).await,
         (Method::Get, ["admin", "images", id, name]) if slug(id) && image_name(name) => {
-            let Some(obj) = bucket.get(format!("images/{id}/{name}")).execute().await? else {
-                return Response::error("Not found", 404);
-            };
-            let mime = obj
-                .http_metadata()
-                .content_type
-                .unwrap_or("application/octet-stream".into());
-            Ok(
-                Response::from_stream(obj.body().ok_or("Missing body")?.stream()?)?
-                    .with_headers(headers(&mime, "no-store")?),
-            )
+            image(&bucket, id, name, "no-store").await
         }
         (Method::Get, ["api", "episodes"]) => {
             let list = bucket
@@ -229,7 +296,12 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
         }
         (Method::Get, ["api", "episodes", id]) if slug(id) => {
             let Some(obj) = bucket.get(format!("episodes/{id}.json")).execute().await? else {
-                return Response::error("Not found", 404);
+                let Some(paid) = stored_paid(&bucket, id).await? else {
+                    return Response::error("Not found", 404);
+                };
+                let body = paid.reader_json(purchased(&req, &env, id).await?)?;
+                return Ok(Response::from_json(&body)?
+                    .with_headers(headers("application/json", "private, no-store")?));
             };
             let etag = obj.http_etag();
             let bytes = obj.body().ok_or("Missing body")?.bytes().await?;
@@ -240,7 +312,14 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
         (Method::Get, ["images", id, name]) if slug(id) && image_name(name) => {
             // Only images referenced by a published episode are public.
             let Some(episode) = bucket.get(format!("episodes/{id}.json")).execute().await? else {
-                return Response::error("Not found", 404);
+                let Some(paid) = stored_paid(&bucket, id).await? else {
+                    return Response::error("Not found", 404);
+                };
+                return match paid.image_access(name, purchased(&req, &env, id).await?) {
+                    ImageAccess::Public => image(&bucket, id, name, "public, max-age=300").await,
+                    ImageAccess::Buyer => image(&bucket, id, name, "private, no-store").await,
+                    ImageAccess::Denied => Response::error("Not found", 404),
+                };
             };
             let ep: Episode =
                 serde_json::from_slice(&episode.body().ok_or("Missing body")?.bytes().await?)
@@ -253,17 +332,7 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
             {
                 return Response::error("Not found", 404);
             }
-            let Some(obj) = bucket.get(format!("images/{id}/{name}")).execute().await? else {
-                return Response::error("Not found", 404);
-            };
-            let mime = obj
-                .http_metadata()
-                .content_type
-                .unwrap_or("application/octet-stream".into());
-            Ok(
-                Response::from_stream(obj.body().ok_or("Missing body")?.stream()?)?
-                    .with_headers(headers(&mime, "public, max-age=300")?),
-            )
+            image(&bucket, id, name, "public, max-age=300").await
         }
         (Method::Put, ["admin", "images", id, name]) if slug(id) && image_name(name) => {
             let mime = match name.rsplit('.').next().unwrap_or_default() {
@@ -307,7 +376,9 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
         }
         (Method::Delete, ["admin", "images", id]) if slug(id) => {
             // Published episodes must be withdrawn before their image objects are purged.
-            if bucket.head(format!("episodes/{id}.json")).await?.is_some() {
+            if bucket.head(format!("episodes/{id}.json")).await?.is_some()
+                || bucket.head(format!("paid/{id}.json")).await?.is_some()
+            {
                 return Response::error("Unpublish the episode before purging images", 409);
             }
             let prefix = format!("images/{id}/");
@@ -331,8 +402,19 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
             )?
             .with_headers(headers("application/json", "no-store")?))
         }
-        (Method::Delete, ["admin", "episodes", id]) if slug(id) => {
-            let key = format!("episodes/{id}.json");
+        (Method::Get, ["admin", "paid-episodes", id]) if slug(id) => {
+            let Some(paid) = stored_paid(&bucket, id).await? else {
+                return Response::error("Not found", 404);
+            };
+            Ok(Response::from_json(&paid)?.with_headers(headers("application/json", "no-store")?))
+        }
+        (Method::Delete, ["admin", kind @ ("episodes" | "paid-episodes"), id]) if slug(id) => {
+            let prefix = if *kind == "episodes" {
+                "episodes"
+            } else {
+                "paid"
+            };
+            let key = format!("{prefix}/{id}.json");
             bucket.delete(&key).await?;
             // R2 ETags are content based. Never reuse a generation, including retries
             // for missing episodes, or an old catalog index could become valid.
@@ -353,37 +435,18 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
             if bytes.len() > 256 * 1024 {
                 return Response::error("Too large", 413);
             }
+            // Never publish a paid manuscript for free, by payload or by ID.
+            let is_paid = |v: &serde_json::Value| v.get("previewBlocks").is_some();
+            if serde_json::from_slice(&bytes).is_ok_and(|v| is_paid(&v))
+                || bucket.head(format!("paid/{id}.json")).await?.is_some()
+            {
+                return Response::error("This is a paid episode", 409);
+            }
             let Ok(ep) = serde_json::from_slice::<Episode>(&bytes) else {
                 return Response::error("Invalid episode JSON", 400);
             };
-            if ep.title.trim().is_empty()
-                || ep.title.len() > 500
-                || ep.blocks.is_empty()
-                || ep.blocks.len() > 500
-            {
-                return Response::error("Invalid episode", 400);
-            }
-            if let Some(cover) = &ep.cover {
-                if !image_name(cover)
-                    || bucket.head(format!("images/{id}/{cover}")).await?.is_none()
-                {
-                    return Response::error("Upload a valid cover before publishing", 409);
-                }
-            }
-            let mut images = 0;
-            for block in &ep.blocks {
-                if let Block::Image { src, .. } = block {
-                    if !image_name(src) {
-                        return Response::error("Invalid image name", 400);
-                    }
-                    if bucket.head(format!("images/{id}/{src}")).await?.is_none() {
-                        return Response::error("Upload images before publishing", 409);
-                    }
-                    images += 1;
-                }
-            }
-            if images == 0 {
-                return Response::error("An image is required", 400);
+            if let Some((message, status)) = publish_error(&bucket, id, &ep).await? {
+                return Response::error(message, status);
             }
             let published = bucket
                 .put(format!("episodes/{id}.json"), serde_json::to_vec(&ep)?)
@@ -392,6 +455,37 @@ async fn handle(mut req: Request, env: Env) -> Result<Response> {
                 .ok_or("Episode was not stored")?;
             bucket
                 .put("catalog/generation", format!("{}-{id}", published.etag()))
+                .execute()
+                .await?;
+            Response::empty().map(|r| r.with_status(204))
+        }
+        (Method::Put, ["admin", "paid-episodes", id]) if slug(id) => {
+            let bytes = req.bytes().await?;
+            if bytes.len() > 256 * 1024 {
+                return Response::error("Too large", 413);
+            }
+            let Ok(paid) = serde_json::from_slice::<PaidEpisode>(&bytes) else {
+                return Response::error("Invalid episode JSON", 400);
+            };
+            if let Err(message) = paid.validate() {
+                return Response::error(message, 400);
+            }
+            if bucket.head(format!("episodes/{id}.json")).await?.is_some() {
+                return Response::error("This episode is already free", 409);
+            }
+            if let Some((message, status)) = publish_error(&bucket, id, &paid.episode).await? {
+                return Response::error(message, status);
+            }
+            let published = bucket
+                .put(format!("paid/{id}.json"), serde_json::to_vec(&paid)?)
+                .execute()
+                .await?
+                .ok_or("Episode was not stored")?;
+            bucket
+                .put(
+                    "catalog/generation",
+                    format!("{}-paid-{id}", published.etag()),
+                )
                 .execute()
                 .await?;
             Response::empty().map(|r| r.with_status(204))
@@ -419,18 +513,15 @@ mod tests {
     }
     #[test]
     fn reads_existing_episode_format() {
-        let ep: Episode = serde_json::from_str(include_str!(
-            "../../examples/pochis-handshake/webtoon/episode.json"
-        ))
-        .unwrap();
-        let encoded = serde_json::to_value(&ep).unwrap();
-        assert_eq!(encoded["subtitle"], "ポチと魔王の、おて。");
-        assert_eq!(
-            ep.blocks
-                .iter()
-                .filter(|b| matches!(b, Block::Image { .. }))
-                .count(),
-            4
-        );
+        let published = serde_json::json!({
+            "title": "作品", "subtitle": "第一話", "cover": "cover.jpg",
+            "blocks": [
+                {"type": "image", "src": "01.png", "alt": "絵"},
+                {"type": "spacer", "size": "phone-940"},
+                {"type": "speech", "speaker": "主人公", "text": "台詞"}
+            ]
+        });
+        let ep: Episode = serde_json::from_value(published.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&ep).unwrap(), published);
     }
 }

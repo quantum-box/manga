@@ -105,15 +105,34 @@ manifestの `seriesIds` と `chapterNumbers` で対象を検証する。各回�
 | GET `/api/episodes` | エピソードID一覧（最大1000件） |
 | GET `/api/episodes/:id` | 公開エピソード |
 | GET `/images/:id/:name` | 公開エピソードが参照する画像だけ配信 |
+| GET `/api/v2/catalog` | Web用の一覧。v1の内容に有料話を加え、有料話だけに`access.priceYen`を付ける |
+| GET / PUT / DELETE `/admin/paid-episodes/:id` | Bearer認証付きの有料話の読み戻し・公開・公開解除 |
 | PUT `/admin/images/:id/:name` | Bearer認証付き画像アップロード |
 | PUT `/admin/episodes/:id` | Bearer認証付き公開・更新 |
 | DELETE `/admin/episodes/:id` | Bearer認証付き公開解除（一覧キャッシュも更新。画像の原本は保持） |
 | DELETE `/admin/images/:id` | Bearer認証付き画像実体削除。公開中は409。1回で最大1000件、`remaining: true`なら再実行 |
 
-現段階は無料公開・単一管理者のMVP。課金、読者アカウント、
+現段階は単一管理者のMVP。購入処理、読者アカウント、
 管理画面、画像変換、1000件超のページング、未公開画像の自動回収は未実装。
 デプロイ後は画像アップロード→公開→読者GETの実データ照合を行い、管理者用PUTが
 トークン無しで401になることを確認する。
+
+## 有料話
+
+有料話は1話60円（税込、`src/access.rs`の`PRICE_YEN`）。購入機能ができるまでは、公開しても試し読みだけが読める。
+
+```sh
+# 先頭から6ブロックを試し読みにして公開する
+python3 scripts/publish_episode.py https://manga-server.txcloud.app <公開ID> <episode.json> --paid-after 6
+```
+
+- 本文JSONは`episodes/`ではなく`paid/`に保存する。無料用の経路、iOSの一覧、以前の版のサーバーからは読めない。
+- 未購入の応答には、有料部分のブロックも画像名も含めない。有料画像のURLを直接開くと404になる。
+- 表紙は必須。有料部分の画像を表紙や試し読みに使う原稿は公開を拒否する。
+- 公開中の有料話と同じIDの無料公開、`previewBlocks`を含む原稿の無料公開は409で拒否する。
+- iOSアプリ内のリーダーはv1の一覧を使い、有料話への案内を出さない。
+- 有料話の原稿と画像は、公開リポジトリであるここへコミットしない。
+- `publish_latest_webtoons.py`は無料話専用。
 
 ## iOS配信API v1
 
