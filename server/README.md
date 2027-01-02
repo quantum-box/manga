@@ -170,7 +170,7 @@ TACHYONの会員名簿（end-user directory）を使う。次の4つがそろう
 - 同じ会員の同じ話には、支払い中または支払い済みの注文を1つしか作れない。複数のタブで押しても二重に請求しない。
 - 本文を開くのは、注文番号・金額・通貨がTACHYONの答えと一致した支払いだけ。途中でタブを閉じても、次に話を開いたときに確認する。
 - 通知の受け口は`POST /v1/webhooks/tachyon/stripe/{tenant}`。全額返金の通知が届くと読めなくなる。一部返金では変わらない。
-- **TACHYONは今のところ、支払いの通知をFieldにしか送らず、返金の通知は送らない。** 本番で売る前にTACHYON側の対応が要る。
+- 支払いと返金の通知を受け取るには、tenantの`stripe`設定に`event_webhook_origin`（`APP_ORIGIN`と同じ値）を加え、Stripeで`payment_intent.succeeded`と`charge.refunded`を購読する。
 - 退会者の購入記録は、会員を特定できない形にして売上として残す。
 - 読めるかどうかの判定は`lib.rs`の`unlocked`に集めている。購入以外の開け方を足すときもここに加える。
 

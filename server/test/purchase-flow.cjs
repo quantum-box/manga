@@ -7,7 +7,15 @@ const {origin, ok, serve, admin, png} = require('./harness.cjs');
 
 const secret = 'whsec_fake';
 const stripeScript = `window.Stripe = () => ({
-  elements: ({clientSecret}) => ({clientSecret, create: () => ({mount: el => { el.textContent = 'カード入力欄'; }})}),
+  elements: ({clientSecret}) => ({clientSecret, create: () => {
+    const on = {};
+    return {on: (name, run) => { on[name] = run; }, mount: el => {
+      el.textContent = 'カード入力欄';
+      window.fieldsReady = () => on.ready();
+      window.fieldsFailed = () => on.loaderror();
+      if (!window.holdFields) on.ready();
+    }};
+  }}),
   confirmPayment: async ({elements}) => window.fakePay(elements.clientSecret),
 });`;
 const event = (type, object, {key = secret, age = 0, tenant = 'tn_test'} = {}) => {
@@ -58,8 +66,16 @@ const event = (type, object, {key = secret, age = 0, tenant = 'tn_test'} = {}) =
     ok('locked before paying', await image(ids[0], 'a.png') === 200 && await image(ids[0], 'b.png') === 404);
     if (process.env.SHOTS) await page.screenshot({path: process.env.SHOTS + '/paywall.png', fullPage: true});
 
+    await page.evaluate(() => { window.holdFields = true; });
     await button.click();
     const pay = page.getByRole('button', {name: '60円（税込）を支払う'});
+    await pay.waitFor();
+    ok('cannot pay before the card fields are ready', await pay.isDisabled());
+    await page.evaluate(() => window.fieldsFailed());
+    await page.getByText('支払いを始められませんでした').waitFor();
+    await button.click(); await pay.waitFor();
+    await page.evaluate(() => window.fieldsReady());
+    ok('can pay once they are, also after a failed start', await pay.isEnabled());
     outcome = 'declined'; await pay.click();
     await page.getByText('カードが拒否されました').waitFor();
     ok('a declined card unlocks nothing', await image(ids[0], 'b.png') === 404);
