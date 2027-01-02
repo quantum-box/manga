@@ -76,8 +76,13 @@ async function startPurchase(id, paywall, button, status) {
     const form = document.createElement('form'); form.className = 'payment';
     const fields = document.createElement('div');
     const pay = text('button', button.dataset.price + 'を支払う', 'primary');
-    form.append(fields, pay); button.replaceWith(form); status.textContent = '';
-    elements.create('payment').mount(fields);
+    form.append(fields, pay); button.replaceWith(form);
+    // Confirming before the fields are ready fails and leaves the button dead.
+    pay.disabled = true;
+    const payment = elements.create('payment');
+    payment.on('ready', () => { pay.disabled = false; status.textContent = ''; });
+    payment.on('loaderror', () => { form.replaceWith(button); button.disabled = false; status.textContent = paymentFailed; });
+    payment.mount(fields);
     form.addEventListener('submit', async event => {
       event.preventDefault(); pay.disabled = true; status.textContent = '支払いを確認しています…';
       try {
